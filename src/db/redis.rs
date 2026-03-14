@@ -52,7 +52,7 @@ impl RedisManager {
             
             while let Some(msg) = stream.next().await {
                 let channel: String = msg.get_channel_name().to_string();
-                
+
                 if channel.starts_with("relay:") {
                     let blinded_id = &channel[6..];
                     let payload: String = msg.get_payload().unwrap_or_default();
