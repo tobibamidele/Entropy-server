@@ -72,163 +72,119 @@ impl MessageRelay {
         let routing = self.extract_routing(message_json);
         if !routing.valid { return; }
 
-        // Match C++: handle pings/dummies
-        if routing.msg_type == "ping" || routing.msg_type == "dummy" || routing.msg_type == "dummy_pacing" {
+        // Ping/dummy: echo a dummy ack to the sender and stop
+        if matches!(
+            routing.msg_type.as_str(),
+            "ping" | "dummy" | "dummy_pacing"
+        ){
             if let Some(sender_tx) = self.registry.get_connection(sender_id) {
                 self.handle_dummy(sender_tx).await;
             }
             return;
         }
 
-        let val_res: Result<Value, _> = serde_json::from_str(message_json);
-        let obj = match val_res {
+        let obj = match serde_json::from_str::<Value>(message_json) {
             Ok(Value::Object(o)) => o,
             _ => return,
         };
 
-        // Reconstruct clean message (1-to-1 scrubbing)
-        let mut clean_msg = json!({
-            "sender": sender_id
-        });
-        
-        // Pass-through specific keys
-        let keys = ["type", "fragmentId", "index", "total", "data", "bundle", "body", "content", "id", "pow", "payload", "pq_ciphertext", "sender_identity_key", "ephemeral_key", "target_hash"];
-        for key in keys {
-            if let Some(v) = obj.get(key) {
-                clean_msg[key] = v.clone();
+        // we won't forward the raw identity hash of the sender.
+        // instead, include the *blinded* sender ID so the recipient cannot trivially
+        // correlate this message with the sender's identity without the server salt.
+
+        let blinded_sender = self.registry.blind_id(sender_id);
+
+        let mut clean_msg = json!({"sender": blinded_sender});
+
+        // allowlisted key => anything not here is stripped
+        const ALLOWED_KEYS: &[&str] = &[
+            "type",
+            "fragmentId",
+            "index",
+            "total",
+            "data",
+            "bundle",
+            "body",
+            "content",
+            "id",
+            "pow",
+            "payload",
+            "pq_ciphertext",
+            "sender_identity_key",
+            "ephemeral_key",
+            "target_hash",
+        ];
+        for key in ALLOWED_KEYS {
+            if let Some(v) = obj.get(*key) {
+                clean_msg[*key] = v.clone();
             }
         }
 
         let is_media = routing.msg_type == "msg_fragment";
         TrafficNormalizer::pad_json(&mut clean_msg);
-        let final_json = serde_json::to_string(&clean_msg).unwrap();
+        let final_json = serde_json::to_string(&clean_msg).unwrap_or_default();
 
-        if !routing.to.is_empty() {
-            // Match C++: Recipient flood check (rcv: key)
-            let rcv_limit = self.redis.check_rate_limit(&format!("rcv:{}", routing.to), 1000, 10, 1).await.unwrap_or(crate::db::redis::RateLimitResult { allowed: true, current: 0, limit: 1000, reset_after_sec: 0 });
-            if !rcv_limit.allowed {
-                self.metrics.increment_counter("recipient_flood_blocked", 1.0);
-                return;
-            }
+        if routing.to.is_empty() { return; }
 
-            if let Some(recipient_tx) = self.registry.get_connection(&routing.to) {
-                // Local delivery (async with jitter)
-                let delay = thread_rng().gen_range(10..50);
-                let msg = QueuedMessage {
-                    msg: axum::extract::ws::Message::Text(final_json.into()),
-                    is_media,
-                };
-                tokio::spawn(async move {
-                    sleep(Duration::from_millis(delay)).await;
-                    let _ = recipient_tx.send(msg);
-                });
-            } else {
-                // Remote delivery
-                let _ = self.redis.publish_message(&routing.to, &final_json).await;
-                let stored = self.redis.store_offline_message(&routing.to, &final_json).await.unwrap_or(false);
-                
-                if let Some(sender_tx) = self.registry.get_connection(sender_id) {
-                    let mut response = if stored {
-                        json!({
-                            "type": "delivery_status",
-                            "target": routing.to,
-                            "status": "relayed"
-                        })
-                    } else {
-                        self.metrics.increment_counter("storage_failure", 1.0);
-                        json!({
-                            "type": "error",
-                            "code": "storage_failed",
-                            "message": "Recipient offline and storage unavailable"
-                        })
-                    };
-                    
-                    TrafficNormalizer::pad_json(&mut response);
-                    let ack_str = serde_json::to_string(&response).unwrap();
-                    let delay = thread_rng().gen_range(10..50);
-                    tokio::spawn(async move {
-                        sleep(Duration::from_millis(delay)).await;
-                        let _ = sender_tx.send(QueuedMessage {
-                            msg: axum::extract::ws::Message::Text(ack_str.into()),
-                            is_media: false,
-                        });
-                    });
-                }
-            }
-        }
-    }
-
-    pub async fn relay_binary(&self, target_hash: &str, data: &[u8], sender_id: &str) {
-        if data.len() + sender_id.len() > self.config.max_message_size { return; }
-        
-        tracing::debug!("relay_binary: from={} to={} size={}", sender_id, target_hash, data.len());
-        
-        let mut payload = Vec::with_capacity(sender_id.len() + data.len());
-        payload.extend_from_slice(sender_id.as_bytes());
-        payload.extend_from_slice(data);
-
-        // Binary normalization (1-to-1 parity)
-        if payload.len() < TrafficNormalizer::REQUIRED_PACKET_SIZE {
-            payload.resize(TrafficNormalizer::REQUIRED_PACKET_SIZE, 0);
+        // recipient flood guard
+        let rcv_limit = self
+            .redis
+            .check_rate_limit(&format!("rcv:{}", routing.to), 1000, 10, 1)
+            .await
+            .unwrap_or(crate::db::redis::RateLimitResult {
+                allowed: true,
+                current: 0,
+                limit: 1000,
+                reset_after_sec: 0,
+            });
+        if !rcv_limit.allowed {
+            self.metrics.increment_counter("recipient_flood_blocked", 1.0);
+            return;
         }
 
-        if let Some(recipient_tx) = self.registry.get_connection(target_hash) {
-            // Local delivery (async with jitter matching C++ logic)
-            let delay = thread_rng().gen_range(10..50);
+        if let Some(recipient_tx) = self.registry.get_connection(&routing.to) {
+            // local delivery with random jitter (10-50 ms). (resisting timing attacks)
+            let delay = thread_rng().gen_range(10..50u64);
             let msg = QueuedMessage {
-                msg: axum::extract::ws::Message::Binary(payload.into()),
-                is_media: true,
+                msg: axum::extract::ws::Message::Text(final_json.into()),
+                is_media,
             };
-            
-            let self_clone = self.registry.clone();
-            let sender_id_string = sender_id.to_string();
-            
             tokio::spawn(async move {
                 sleep(Duration::from_millis(delay)).await;
-                if recipient_tx.send(msg).is_ok() {
-                    // ACK to sender after successful local relay (Match C++: sender->send_text)
-                    if let Some(sender_tx) = self_clone.get_connection(&sender_id_string) {
-                        let mut response = json!({
-                            "type": "relay_success",
-                            "status": "relayed"
-                        });
-                        TrafficNormalizer::pad_json(&mut response);
-                        let _ = sender_tx.send(QueuedMessage {
-                            msg: axum::extract::ws::Message::Text(serde_json::to_string(&response).unwrap().into()),
-                            is_media: false,
-                        });
-                    }
-                }
+                let _ = recipient_tx.send(msg);
             });
         } else {
-            // Remote/Offline delivery (Match C++ cross-instance logic)
-            let wrapper = json!({
-                "type": "binary_payload",
-                "sender": sender_id,
-                "data_hex": hex::encode(data)
-            });
-            let wrapper_str = serde_json::to_string(&wrapper).unwrap();
-            
-            // 1. Publish to Redis for other instances
-            let _ = self.redis.publish_message(target_hash, &wrapper_str).await;
-            
-            // 2. Store in Redis for offline delivery (CRITICAL FIX)
-            let _stored = self.redis.store_offline_message(target_hash, &wrapper_str).await.unwrap_or(false);
-            
-            // 3. ACK to sender (Match C++: delivery_status vs relay_success)
+            // remote / offline delivery
+            let _ = self.redis.publish_message(&routing.to, &final_json).await;
+            let stored = self
+                .redis
+                .store_offline_message(&routing.to, &final_json)
+                .await
+                .unwrap_or(false);
+
             if let Some(sender_tx) = self.registry.get_connection(sender_id) {
-                let delay = thread_rng().gen_range(10..50);
-                let mut response = json!({
-                    "type": "delivery_status",
-                    "target": target_hash,
-                    "status": "relayed"
-                });
+                let mut response = if stored {
+                    json!({
+                        "type": "delivery_status",
+                        "target": routing.to,
+                        "status": "relayed",
+                    })
+                } else {
+                    self.metrics.increment_counter("storage_failure", 1.0);
+                    json!({
+                        "type": "error",
+                        "code": "storage_failed",
+                        "message": "Recipient offline and storage unavailable",
+                    })
+                };
+
                 TrafficNormalizer::pad_json(&mut response);
-                
+                let ack_str = serde_json::to_string(&response).unwrap_or_default();
+                let delay = thread_rng().gen_range(10..50u64);
                 tokio::spawn(async move {
                     sleep(Duration::from_millis(delay)).await;
-                    let _ = sender_tx.send(QueuedMessage {
-                        msg: axum::extract::ws::Message::Text(serde_json::to_string(&response).unwrap().into()),
+                    let _ = sender_tx.send(QueuedMessage { 
+                        msg: axum::extract::ws::Message::Text(ack_str.into()),
                         is_media: false,
                     });
                 });
@@ -236,11 +192,106 @@ impl MessageRelay {
         }
     }
 
+    pub async fn relay_binary(&self, target_hash: &str, data: &[u8], sender_id: &str) {
+        if data.len() + sender_id.len() > self.config.max_message_size {
+            return;
+        }
+
+        tracing::debug!(
+            "relay_binary: from=(blinded) to={} size={}",
+            target_hash,
+            data.len()
+        );
+
+        // Prepend the *blinded* sender ID (64-byte hex, zero-padded) so the
+        // recipient can identify the source without knowing the raw identity hash.
+        let blinded_sender = self.registry.blind_id(sender_id);
+        let mut payload = Vec::with_capacity(blinded_sender.len() + data.len());
+        payload.extend_from_slice(blinded_sender.as_bytes());
+        payload.extend_from_slice(data);
+
+        if payload.len() < TrafficNormalizer::REQUIRED_PACKET_SIZE {
+            payload.resize(TrafficNormalizer::REQUIRED_PACKET_SIZE, 0);
+        }
+
+        if let Some(recipient_tx) = self.registry.get_connection(target_hash) {
+            let delay = thread_rng().gen_range(10..50u64);
+            let msg = QueuedMessage {
+                msg: axum::extract::ws::Message::Binary(payload.into()),
+                is_media: true,
+            };
+
+            let registry_clone = self.registry.clone();
+            let sender_id_string = sender_id.to_string();
+
+            tokio::spawn(async move {
+                sleep(Duration::from_millis(delay)).await;
+                if recipient_tx.send(msg).is_ok() {
+                    if let Some(sender_tx) = registry_clone.get_connection(&sender_id_string) {
+                        let mut response = json!({
+                            "type": "relay_success",
+                            "status": "relayed"
+                        });
+                        TrafficNormalizer::pad_json(&mut response);
+                        let _ = sender_tx.send(QueuedMessage {
+                            msg: axum::extract::ws::Message::Text(
+                                serde_json::to_string(&response)
+                                    .unwrap_or_default()
+                                    .into(),
+                            ),
+                            is_media: false,
+                        });
+                    }
+                }
+            });
+        } else {
+            // Use blinded sender in the wrapper so the plaintext hash never
+            // appears in Redis pub/sub channels or AOF logs.
+            let wrapper = json!({
+                "type": "binary_payload",
+                "sender": blinded_sender,
+                "data_hex": hex::encode(data)
+            });
+            let wrapper_str = serde_json::to_string(&wrapper).unwrap_or_default();
+
+            let _ = self.redis.publish_message(target_hash, &wrapper_str).await;
+            let _ = self
+                .redis
+                .store_offline_message(target_hash, &wrapper_str)
+            .await;
+
+            if let Some(sender_tx) = self.registry.get_connection(sender_id) {
+                let delay = thread_rng().gen_range(10..50u64);
+                let mut response = json!({
+                    "type": "delivery_status",
+                    "target": target_hash,
+                    "status": "relayed"
+                });
+                TrafficNormalizer::pad_json(&mut response);
+
+                tokio::spawn(async move {
+                    sleep(Duration::from_millis(delay)).await;
+                    let _ = sender_tx.send(QueuedMessage {
+                        msg: axum::extract::ws::Message::Text(
+                            serde_json::to_string(&response)
+                                .unwrap_or_default()
+                                .into(),
+                        ),
+                        is_media: false,
+                    });
+                });
+            }
+        }
+    }
+
+
     pub async fn relay_volatile(&self, target_hash: &str, data: &[u8], sender_id: &str) {
         tracing::debug!("relay_volatile: from={} to={} size={}", sender_id, target_hash, data.len());
 
-        let mut payload = Vec::with_capacity(64 + data.len());
-        let sender_padded = format!("{: <64}", sender_id);
+        // 64 byte zero-padded blinded sender prefix (matches cpp 64-byte header)
+        let blinded_sender = self.registry.blind_id(sender_id);
+        let sender_padded = format!("{:\x00<64}", &blinded_sender[..blinded_sender.len().min(64)]);
+        let mut payload = Vec::with_capacity(sender_padded.len() + data.len());
         payload.extend_from_slice(sender_padded.as_bytes());
         payload.extend_from_slice(data);
 
@@ -265,9 +316,10 @@ impl MessageRelay {
     }
 
     pub async fn relay_group_message(&self, targets: &Vec<Value>, sender_id: &str) {
+        let blinded_sender = self.registry.blind_id(sender_id);
         let target_count = targets.len().min(100);
-        for i in 0..target_count {
-            let target_val = &targets[i];
+
+        for target_val in targets.iter().take(target_count) {
             let Some(target_obj) = target_val.as_object() else { continue; };
             let Some(to) = target_obj.get("to").and_then(|t| t.as_str()) else { continue; };
             let Some(body) = target_obj.get("body") else { continue; };
@@ -282,7 +334,7 @@ impl MessageRelay {
             }
 
             TrafficNormalizer::pad_json(&mut clean_msg);
-            let final_json = serde_json::to_string(&clean_msg).unwrap();
+            let final_json = serde_json::to_string(&clean_msg).unwrap_or_default();
 
             if let Some(recipient_tx) = self.registry.get_connection(to) {
                 let _ = recipient_tx.send(QueuedMessage {
@@ -302,7 +354,7 @@ impl MessageRelay {
             "timestamp": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
         });
         TrafficNormalizer::pad_json(&mut ack);
-        let ack_str = serde_json::to_string(&ack).unwrap();
+        let ack_str = serde_json::to_string(&ack).unwrap_or_default();
         
         let delay = thread_rng().gen_range(10..50);
         tokio::spawn(async move {
@@ -331,7 +383,7 @@ impl MessageRelay {
                 wrapper["payload"] = json!(msg_json);
             }
 
-            let final_payload = serde_json::to_string(&wrapper).unwrap();
+            let final_payload = serde_json::to_string(&wrapper).unwrap_or_default();
             let delay = (i as u64) * pacing_interval_ms + thread_rng().gen_range(0..50);
             let tx = recipient_tx.clone();
             tokio::spawn(async move {
